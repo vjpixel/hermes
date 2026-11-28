@@ -4226,6 +4226,93 @@ def _run_job_script_with_claim_heartbeat(
         heartbeat_thread.join(timeout=1.0)
 
 
+_PRE_SCRIPT_LOG_NAME = "pre-script.log"
+_PRE_SCRIPT_LOG_MAX_CHARS = 2000
+_PRE_SCRIPT_LOG_MAX_BYTES = 1_000_000
+_PRE_SCRIPT_MAX_RETRIES = 5
+_PRE_SCRIPT_NO_RETRY_PREFIXES = (
+    "Script timed out after",
+    "Script cancelled because",
+    "Blocked:",
+    "Script not found",
+    "Script path is not a file",
+)
+
+
+def _append_pre_script_log(job_id: str, line: str) -> None:
+    """Append one line to the job's ``pre-script.log``. Never raises (fail-soft)."""
+    try:
+        from cron.jobs import _job_output_dir, _secure_dir, _secure_file
+
+        job_output_dir = _job_output_dir(job_id)
+        job_output_dir.mkdir(parents=True, exist_ok=True)
+        _secure_dir(job_output_dir)
+        log_path = job_output_dir / _PRE_SCRIPT_LOG_NAME
+        try:
+            if log_path.stat().st_size > _PRE_SCRIPT_LOG_MAX_BYTES:
+                os.replace(log_path, log_path.with_name(_PRE_SCRIPT_LOG_NAME + ".1"))
+        except OSError:
+            pass
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(line.rstrip("\n") + "\n")
+        _secure_file(log_path)
+    except Exception:
+        logger.warning("Job '%s': could not write pre-script log", job_id, exc_info=True)
+
+
+def _run_pre_script_logged(
+    job: dict,
+    script_path: str,
+    workdir: Optional[str] = None,
+    cancel_event: Optional[_CancelEventLike] = None,
+) -> tuple[bool, str]:
+    """Run a job's pre-script, recording each attempt in ``pre-script.log``.
+
+    Each attempt appends a timestamped line (ISO time, attempt, ok/exit,
+    output excerpt) to ``<cron output>/<job_id>/pre-script.log`` so a pre-script
+    that silently failed (the tick output ``.md`` does not keep it) can be
+    diagnosed afterwards (vjpixel/diaria-studio#14355).
+
+    If the job sets ``script_retries`` (int >= 1, opt-in; default 0) a failed
+    script is retried that many times before giving up. Cancellation and
+    timeouts are never retried. Fail-soft: logging errors never block the tick,
+    and the final ``(ok, output)`` is exactly what the script runner returned.
+    """
+    job_id = str(job.get("id") or "")
+    try:
+        retries = min(_PRE_SCRIPT_MAX_RETRIES, max(0, int(job.get("script_retries") or 0)))
+    except (TypeError, ValueError):
+        logger.warning("Job '%s': invalid script_retries=%r, ignoring", job_id, job.get("script_retries"))
+        retries = 0
+    attempt = 0
+    while True:
+        attempt += 1
+        started = _hermes_now()
+        ok, output = _run_job_script_with_claim_heartbeat(
+            job, script_path, workdir=workdir, cancel_event=cancel_event,
+        )
+        text = " ".join(str(output or "").split())
+        if len(text) > _PRE_SCRIPT_LOG_MAX_CHARS:
+            text = text[:_PRE_SCRIPT_LOG_MAX_CHARS] + "...[truncated]"
+        elapsed = (_hermes_now() - started).total_seconds()
+        status = "ok" if ok else "FAILED"
+        _append_pre_script_log(
+            job_id,
+            f"{started.isoformat()} attempt={attempt} {status} "
+            f"elapsed={elapsed:.1f}s script={script_path} output={text}",
+        )
+        if ok or attempt > retries:
+            return ok, output
+        if cancel_event is not None and cancel_event.is_set():
+            return ok, output
+        if str(output).startswith(_PRE_SCRIPT_NO_RETRY_PREFIXES):
+            return ok, output
+        logger.warning(
+            "Job '%s': pre-script attempt %d/%d failed, retrying: %s",
+            job_id, attempt, retries + 1, text[:200],
+        )
+
+
 def _parse_wake_gate(script_output: str) -> bool:
     """Parse the last non-empty stdout line of a cron job's pre-check script
     as a wake gate.
@@ -5370,7 +5457,7 @@ def run_job(
     prerun_script = None
     script_path = job.get("script")
     if script_path:
-        prerun_script = _run_job_script_with_claim_heartbeat(
+        prerun_script = _run_pre_script_logged(
             job, script_path, cancel_event=cancel_event,
         )
         _ran_ok, _script_output = prerun_script
