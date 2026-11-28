@@ -58,3 +58,44 @@ def test_log_failure_never_blocks(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, "_job_output_dir", _boom)
     assert scheduler._run_pre_script_logged({"id": "j1"}, "r.sh") == (True, "x")
     assert len(calls) == 1
+
+
+def test_retries_capped_at_five(monkeypatch, tmp_path):
+    calls = _patch(monkeypatch, tmp_path, [(False, "boom")])
+    scheduler._run_pre_script_logged({"id": "j1", "script_retries": 1000}, "r.sh")
+    assert len(calls) == 6
+
+
+def test_bad_retries_value_means_zero(monkeypatch, tmp_path):
+    for bad in ("abc", -2, None):
+        calls = _patch(monkeypatch, tmp_path, [(False, "boom")])
+        scheduler._run_pre_script_logged({"id": "j1", "script_retries": bad}, "r.sh")
+        assert len(calls) == 1
+
+
+def test_cancel_and_blocked_not_retried_but_stderr_timeout_is(monkeypatch, tmp_path):
+    calls = _patch(monkeypatch, tmp_path, [(False, "Script cancelled because cron fire ownership was lost")])
+    scheduler._run_pre_script_logged({"id": "j1", "script_retries": 2}, "r.sh")
+    assert len(calls) == 1
+    calls = _patch(monkeypatch, tmp_path, [(False, "Script exited with code 1\nstderr:\ncurl: Operation timed out")])
+    scheduler._run_pre_script_logged({"id": "j1", "script_retries": 1}, "r.sh")
+    assert len(calls) == 2
+
+
+def test_log_truncated_single_line_and_rotated(monkeypatch, tmp_path):
+    _patch(monkeypatch, tmp_path, [(True, "a\nb " + "x" * 5000)])
+    scheduler._run_pre_script_logged({"id": "j1"}, "r.sh")
+    lines = (tmp_path / "j1" / "pre-script.log").read_text().splitlines()
+    assert len(lines) == 1 and "[truncated]" in lines[0]
+    monkeypatch.setattr(scheduler, "_PRE_SCRIPT_LOG_MAX_BYTES", 10)
+    scheduler._run_pre_script_logged({"id": "j1"}, "r.sh")
+    assert (tmp_path / "j1" / "pre-script.log.1").exists()
+    assert len((tmp_path / "j1" / "pre-script.log").read_text().splitlines()) == 1
+
+
+def test_run_job_uses_logged_wrapper(monkeypatch):
+    seen = []
+    monkeypatch.setattr(scheduler, "_run_pre_script_logged",
+                        lambda job, sp, workdir=None, cancel_event=None: (seen.append(sp) or (True, '{"wakeAgent": false}')))
+    scheduler.run_job({"id": "w1", "name": "w", "script": "pre.sh", "prompt": "x"})
+    assert seen == ["pre.sh"]

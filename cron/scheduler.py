@@ -4228,6 +4228,15 @@ def _run_job_script_with_claim_heartbeat(
 
 _PRE_SCRIPT_LOG_NAME = "pre-script.log"
 _PRE_SCRIPT_LOG_MAX_CHARS = 2000
+_PRE_SCRIPT_LOG_MAX_BYTES = 1_000_000
+_PRE_SCRIPT_MAX_RETRIES = 5
+_PRE_SCRIPT_NO_RETRY_PREFIXES = (
+    "Script timed out after",
+    "Script cancelled because",
+    "Blocked:",
+    "Script not found",
+    "Script path is not a file",
+)
 
 
 def _append_pre_script_log(job_id: str, line: str) -> None:
@@ -4239,11 +4248,16 @@ def _append_pre_script_log(job_id: str, line: str) -> None:
         job_output_dir.mkdir(parents=True, exist_ok=True)
         _secure_dir(job_output_dir)
         log_path = job_output_dir / _PRE_SCRIPT_LOG_NAME
+        try:
+            if log_path.stat().st_size > _PRE_SCRIPT_LOG_MAX_BYTES:
+                os.replace(log_path, log_path.with_name(_PRE_SCRIPT_LOG_NAME + ".1"))
+        except OSError:
+            pass
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write(line.rstrip("\n") + "\n")
         _secure_file(log_path)
     except Exception:
-        logger.debug("Job '%s': could not write pre-script log", job_id, exc_info=True)
+        logger.warning("Job '%s': could not write pre-script log", job_id, exc_info=True)
 
 
 def _run_pre_script_logged(
@@ -4266,8 +4280,9 @@ def _run_pre_script_logged(
     """
     job_id = str(job.get("id") or "")
     try:
-        retries = max(0, int(job.get("script_retries") or 0))
+        retries = min(_PRE_SCRIPT_MAX_RETRIES, max(0, int(job.get("script_retries") or 0)))
     except (TypeError, ValueError):
+        logger.warning("Job '%s': invalid script_retries=%r, ignoring", job_id, job.get("script_retries"))
         retries = 0
     attempt = 0
     while True:
@@ -4290,8 +4305,12 @@ def _run_pre_script_logged(
             return ok, output
         if cancel_event is not None and cancel_event.is_set():
             return ok, output
-        if "timed out" in str(output) or "cancelled" in str(output).lower():
+        if str(output).startswith(_PRE_SCRIPT_NO_RETRY_PREFIXES):
             return ok, output
+        logger.warning(
+            "Job '%s': pre-script attempt %d/%d failed, retrying: %s",
+            job_id, attempt, retries + 1, text[:200],
+        )
 
 
 def _parse_wake_gate(script_output: str) -> bool:
